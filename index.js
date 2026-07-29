@@ -32,58 +32,83 @@ const VOICE_SYSTEM_INSTRUCTION = `You're on a live phone call with the user, not
 /**
  * POST /api/chat
  * Body: { messages: [{ role: 'user' | 'assistant', content: string }, ...], mode?: 'text' | 'voice' }
- * Returns: { reply: string }
  *
- * `messages` should include the full conversation so far, ending with the
- * newest user message — the frontend already builds it in this shape.
- * `mode` controls persona + response length — voice replies are deliberately
- * shorter and more conversational since they're spoken aloud, not read.
+ * Streams the reply as Server-Sent Events so the frontend can render it
+ * word-by-word as it's generated, instead of waiting for the full response:
+ *   data: {"delta": "some text"}       — one or more of these as tokens arrive
+ *   data: {"done": true}               — stream finished successfully
+ *   data: {"error": "message"}         — something went wrong mid-stream
+ *
+ * Validation errors (missing key, bad body) are returned as plain JSON with a
+ * real HTTP error status, since those happen *before* we commit to a stream.
+ * Once streaming has started, errors can only be reported as an SSE event —
+ * the HTTP status is already locked in at 200.
  */
 app.post('/api/chat', async (req, res) => {
+  if (!genAI) {
+    return res.status(500).json({
+      error: 'Server is missing GEMINI_API_KEY. Add it to server/.env and restart the server.',
+    });
+  }
+
+  const { messages, mode } = req.body;
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return res.status(400).json({ error: 'Request body must include a non-empty "messages" array.' });
+  }
+
+  const isVoice = mode === 'voice';
+
+  const latest = messages[messages.length - 1];
+  // Gemini's chat API wants prior turns as "history" and the newest message sent separately.
+  const history = messages.slice(0, -1).map((m) => ({
+    role: m.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: m.content }],
+  }));
+
+  const model = genAI.getGenerativeModel({
+    model: 'gemini-2.5-flash',
+    systemInstruction: isVoice ? VOICE_SYSTEM_INSTRUCTION : TEXT_SYSTEM_INSTRUCTION,
+    generationConfig: isVoice
+        ? { temperature: 0.9, maxOutputTokens: 150 } // short and a bit more lively for spoken replies
+        : { temperature: 0.7 },
+  });
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  const sendEvent = (payload) => {
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  // If the client disconnects (e.g. the user sent a new message, aborting this one),
+  // stop writing — there's nothing listening on the other end anymore.
+  let clientDisconnected = false;
+  req.on('close', () => {
+    clientDisconnected = true;
+  });
+
   try {
-    if (!genAI) {
-      return res.status(500).json({
-        error: 'Server is missing GEMINI_API_KEY. Add it to server/.env and restart the server.',
-      });
-    }
-
-    const { messages, mode } = req.body;
-    if (!Array.isArray(messages) || messages.length === 0) {
-      return res.status(400).json({ error: 'Request body must include a non-empty "messages" array.' });
-    }
-
-    const isVoice = mode === 'voice';
-
-    const latest = messages[messages.length - 1];
-    // Gemini's chat API wants prior turns as "history" and the newest message sent separately.
-    const history = messages.slice(0, -1).map((m) => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content }],
-    }));
-
-    const model = genAI.getGenerativeModel({
-      model: 'gemini-2.5-flash',
-      systemInstruction: isVoice ? VOICE_SYSTEM_INSTRUCTION : TEXT_SYSTEM_INSTRUCTION,
-      generationConfig: isVoice
-          ? { temperature: 0.9, maxOutputTokens: 150 } // short and a bit more lively for spoken replies
-          : { temperature: 0.7 },
-    });
-
     const chat = model.startChat({ history });
-    const result = await chat.sendMessage(latest.content);
-    const text = result.response.text();
+    const result = await chat.sendMessageStream(latest.content);
 
-    res.json({ reply: text });
+    for await (const chunk of result.stream) {
+      // if (clientDisconnected) break;
+      const chunkText = chunk.text();
+      if (chunkText) sendEvent({ delta: chunkText });
+    }
+
+    if (!clientDisconnected) sendEvent({ done: true });
   } catch (err) {
-    console.error('Gemini request failed:', err);
+    console.error('Gemini streaming request failed:', err);
     const message = err instanceof Error ? err.message : 'Failed to generate a response.';
-    // Surface rate-limit errors distinctly so the frontend can show a clearer message.
     const isRateLimit = /quota|rate.?limit|429/i.test(message);
-    res.status(isRateLimit ? 429 : 500).json({
-      error: isRateLimit
-          ? 'Free-tier rate limit reached. Wait a moment and try again.'
-          : message,
-    });
+    if (!clientDisconnected) {
+      sendEvent({ error: isRateLimit ? 'Free-tier rate limit reached. Wait a moment and try again.' : message });
+    }
+  } finally {
+    res.end();
   }
 });
 
