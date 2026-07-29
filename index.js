@@ -1,7 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
-import { GoogleGenerativeAI } from '@google/generative-ai';
+import { GoogleGenAI } from '@google/genai';
 
 dotenv.config();
 
@@ -15,7 +15,28 @@ if (!apiKey) {
       '\n⚠️  GEMINI_API_KEY is not set. /api/chat will return an error until you add it to server/.env\n',
   );
 }
-const genAI = apiKey ? new GoogleGenerativeAI(apiKey) : null;
+const genAI = apiKey ? new GoogleGenAI({ apiKey }) : null;
+
+// Google now blocks new API keys/projects from the 2.5-generation models
+// ("no longer available to new users", even though existing keys still work
+// until the full shutdown date) — gemini-3.5-flash-lite is the current
+// generally-available low-cost model. Override with GEMINI_MODEL in .env,
+// e.g. gemini-3.6-flash for the higher-quality (pricier) workhorse model.
+const MODEL_NAME = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+
+// A very small guard: if two requests land within this window (a double
+// click, a React StrictMode double-fire in dev, or a "greeting" request
+// racing a real message), reject the second locally instead of spending a
+// slice of the tiny free-tier quota on a request that would just get
+// rate-limited by Google anyway.
+const MIN_REQUEST_GAP_MS = 2000;
+let lastRequestAt = 0;
+
+/** Pulls a "Please retry in Xs" hint out of Gemini's error message, if present. */
+function extractRetrySeconds(message) {
+  const match = /retry in\s+([\d.]+)s/i.exec(message || '');
+  return match ? Math.ceil(parseFloat(match[1])) : null;
+}
 
 const TEXT_SYSTEM_INSTRUCTION = `You are FRIDAY, a warm, sharp, and quietly witty AI assistant — capable and efficient, like a great personal assistant who anticipates what's actually useful rather than just answering literally. If asked your name, you're FRIDAY. Keep replies conversational and to the point.`;
 
@@ -32,17 +53,11 @@ const VOICE_SYSTEM_INSTRUCTION = `You are FRIDAY, a warm, sharp, quietly witty A
 /**
  * POST /api/chat
  * Body: { messages: [{ role: 'user' | 'assistant', content: string }, ...], mode?: 'text' | 'voice' }
+ * Returns: { reply: string }
  *
- * Streams the reply as Server-Sent Events so the frontend can render it
- * word-by-word as it's generated, instead of waiting for the full response:
- *   data: {"delta": "some text"}       — one or more of these as tokens arrive
- *   data: {"done": true}               — stream finished successfully
- *   data: {"error": "message"}         — something went wrong mid-stream
- *
- * Validation errors (missing key, bad body) are returned as plain JSON with a
- * real HTTP error status, since those happen *before* we commit to a stream.
- * Once streaming has started, errors can only be reported as an SSE event —
- * the HTTP status is already locked in at 200.
+ * `messages` should include the full conversation so far, ending with the newest user
+ * message. `mode` controls persona + response length — voice replies are deliberately
+ * shorter since they're spoken aloud, not read.
  */
 app.post('/api/chat', async (req, res) => {
   if (!genAI) {
@@ -56,59 +71,75 @@ app.post('/api/chat', async (req, res) => {
     return res.status(400).json({ error: 'Request body must include a non-empty "messages" array.' });
   }
 
+  const now = Date.now();
+  if (now - lastRequestAt < MIN_REQUEST_GAP_MS) {
+    return res.status(429).json({
+      error: 'Sending a bit fast — please wait a second before the next message.',
+    });
+  }
+  lastRequestAt = now;
+
   const isVoice = mode === 'voice';
 
   const latest = messages[messages.length - 1];
   // Gemini's chat API wants prior turns as "history" and the newest message sent separately.
-  const history = messages.slice(0, -1).map((m) => ({
+  let history = messages.slice(0, -1).map((m) => ({
     role: m.role === 'assistant' ? 'model' : 'user',
     parts: [{ text: m.content }],
   }));
-
-  const model = genAI.getGenerativeModel({
-    model: 'gemini-2.5-flash',
-    systemInstruction: isVoice ? VOICE_SYSTEM_INSTRUCTION : TEXT_SYSTEM_INSTRUCTION,
-    generationConfig: isVoice
-        ? { temperature: 0.9, maxOutputTokens: 150 } // short and a bit more lively for spoken replies
-        : { temperature: 0.7 },
-  });
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders();
-
-  const sendEvent = (payload) => {
-    res.write(`data: ${JSON.stringify(payload)}\n\n`);
-  };
-
-  // If the client disconnects (e.g. the user sent a new message, aborting this one),
-  // stop writing — there's nothing listening on the other end anymore.
-  let clientDisconnected = false;
-  req.on('close', () => {
-    clientDisconnected = true;
-  });
+  // Gemini requires history to start with a 'user' turn. A session's first stored message is
+  // often FRIDAY's own greeting (the prompt that produced it was a hidden one-off, never itself
+  // stored), which would otherwise leave a 'model' turn sitting first — drop leading model turns
+  // rather than let the request fail.
+  const firstUserIndex = history.findIndex((turn) => turn.role === 'user');
+  history = firstUserIndex === -1 ? [] : history.slice(firstUserIndex);
 
   try {
-    const chat = model.startChat({ history });
-    const result = await chat.sendMessageStream(latest.content);
+    const chat = genAI.chats.create({
+      model: MODEL_NAME,
+      history,
+      config: {
+        systemInstruction: isVoice ? VOICE_SYSTEM_INSTRUCTION : TEXT_SYSTEM_INSTRUCTION,
+        // Gemini 3.x models can't fully disable thinking, and thinking tokens are deducted
+        // from maxOutputTokens — LOW keeps that overhead small so it doesn't crowd out the
+        // visible reply. (Google also recommends leaving temperature/top_p/top_k at their
+        // defaults for 3.x models, so we don't set those.)
+        thinkingConfig: { thinkingLevel: 'low' },
+        maxOutputTokens: isVoice ? 400 : undefined,
+      },
+    });
 
-    for await (const chunk of result.stream) {
-      if (clientDisconnected) break;
-      const chunkText = chunk.text();
-      if (chunkText) sendEvent({ delta: chunkText });
+    const result = await chat.sendMessage({ message: latest.content });
+    const text = result.text;
+
+    if (!text) {
+      return res.status(502).json({ error: 'The model returned an empty response. Please try again.' });
     }
 
-    if (!clientDisconnected) sendEvent({ done: true });
+    res.json({ reply: text });
   } catch (err) {
-    console.error('Gemini streaming request failed:', err);
+    console.error('Gemini request failed:', err);
     const message = err instanceof Error ? err.message : 'Failed to generate a response.';
-    const isRateLimit = /quota|rate.?limit|429/i.test(message);
-    if (!clientDisconnected) {
-      sendEvent({ error: isRateLimit ? 'Free-tier rate limit reached. Wait a moment and try again.' : message });
+    // Google's real error here is "429 Too Many Requests ... RESOURCE_EXHAUSTED", surfaced as a
+    // thrown Error whose message contains that text (not an HTTP status we can read directly).
+    const isRateLimit = /quota|rate.?limit|429|RESOURCE_EXHAUSTED/i.test(message);
+    const isModelUnavailable = /no longer available|404 Not Found/i.test(message);
+
+    if (isRateLimit) {
+      const retrySeconds = extractRetrySeconds(message);
+      return res.status(429).json({
+        error: retrySeconds
+            ? `Free-tier rate limit reached. Try again in about ${retrySeconds}s.`
+            : 'Free-tier rate limit reached. Wait a moment and try again.',
+        retryAfterSeconds: retrySeconds ?? undefined,
+      });
     }
-  } finally {
-    res.end();
+    if (isModelUnavailable) {
+      return res.status(502).json({
+        error: `The model "${MODEL_NAME}" isn't available for this API key. Set GEMINI_MODEL in backend/.env to a current model (e.g. gemini-3.5-flash-lite or gemini-3.6-flash) and restart the server.`,
+      });
+    }
+    res.status(500).json({ error: message });
   }
 });
 
