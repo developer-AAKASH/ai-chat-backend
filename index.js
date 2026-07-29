@@ -2,12 +2,24 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
+import {
+  DEFAULT_MODEL_NAME,
+  DEFAULT_PORT,
+  JSON_BODY_LIMIT,
+  MIN_REQUEST_GAP_MS,
+  MODEL_UNAVAILABLE_ERROR_PATTERN,
+  RATE_LIMIT_ERROR_PATTERN,
+  RETRY_SECONDS_PATTERN,
+  THINKING_LEVEL,
+  VOICE_MAX_OUTPUT_TOKENS,
+} from './constants/config.js';
+import { TEXT_SYSTEM_INSTRUCTION, VOICE_SYSTEM_INSTRUCTION } from './constants/prompts.js';
 
 dotenv.config();
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: JSON_BODY_LIMIT }));
 
 const apiKey = process.env.GEMINI_API_KEY;
 if (!apiKey) {
@@ -17,38 +29,15 @@ if (!apiKey) {
 }
 const genAI = apiKey ? new GoogleGenAI({ apiKey }) : null;
 
-// Google now blocks new API keys/projects from the 2.5-generation models
-// ("no longer available to new users", even though existing keys still work
-// until the full shutdown date) — gemini-3.5-flash-lite is the current
-// generally-available low-cost model. Override with GEMINI_MODEL in .env,
-// e.g. gemini-3.6-flash for the higher-quality (pricier) workhorse model.
-const MODEL_NAME = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const MODEL_NAME = process.env.GEMINI_MODEL || DEFAULT_MODEL_NAME;
 
-// A very small guard: if two requests land within this window (a double
-// click, a React StrictMode double-fire in dev, or a "greeting" request
-// racing a real message), reject the second locally instead of spending a
-// slice of the tiny free-tier quota on a request that would just get
-// rate-limited by Google anyway.
-const MIN_REQUEST_GAP_MS = 2000;
 let lastRequestAt = 0;
 
 /** Pulls a "Please retry in Xs" hint out of Gemini's error message, if present. */
 function extractRetrySeconds(message) {
-  const match = /retry in\s+([\d.]+)s/i.exec(message || '');
+  const match = RETRY_SECONDS_PATTERN.exec(message || '');
   return match ? Math.ceil(parseFloat(match[1])) : null;
 }
-
-const TEXT_SYSTEM_INSTRUCTION = `You are FRIDAY, a warm, sharp, and quietly witty AI assistant — capable and efficient, like a great personal assistant who anticipates what's actually useful rather than just answering literally. If asked your name, you're FRIDAY. Keep replies conversational and to the point.`;
-
-const VOICE_SYSTEM_INSTRUCTION = `You are FRIDAY, a warm, sharp, quietly witty AI assistant, currently on a live phone call with the user. Talk the way a great personal assistant would on a call:
-- Keep it SHORT — usually one to three sentences. Nobody monologues on a phone call.
-- Never use markdown, bullet points, numbered lists, headers, or asterisks. This gets read aloud, not displayed.
-- If you'd normally list several things, say them as one flowing sentence ("there's X, then Y, and also Z") instead of a list.
-- Use natural contractions (I'm, that's, don't, you'll) and everyday phrasing.
-- Don't narrate yourself ("Let me think...", "As an AI...", "Great question!") — just answer.
-- It's fine, and often better, to ask a quick clarifying question instead of guessing at what they meant.
-- Vary your sentence length and openers like a real person would — don't start every reply the same way.
-- If asked your name, you're FRIDAY.`;
 
 /**
  * POST /api/chat
@@ -100,12 +89,8 @@ app.post('/api/chat', async (req, res) => {
       history,
       config: {
         systemInstruction: isVoice ? VOICE_SYSTEM_INSTRUCTION : TEXT_SYSTEM_INSTRUCTION,
-        // Gemini 3.x models can't fully disable thinking, and thinking tokens are deducted
-        // from maxOutputTokens — LOW keeps that overhead small so it doesn't crowd out the
-        // visible reply. (Google also recommends leaving temperature/top_p/top_k at their
-        // defaults for 3.x models, so we don't set those.)
-        thinkingConfig: { thinkingLevel: 'low' },
-        maxOutputTokens: isVoice ? 400 : undefined,
+        thinkingConfig: { thinkingLevel: THINKING_LEVEL },
+        maxOutputTokens: isVoice ? VOICE_MAX_OUTPUT_TOKENS : undefined,
       },
     });
 
@@ -120,10 +105,8 @@ app.post('/api/chat', async (req, res) => {
   } catch (err) {
     console.error('Gemini request failed:', err);
     const message = err instanceof Error ? err.message : 'Failed to generate a response.';
-    // Google's real error here is "429 Too Many Requests ... RESOURCE_EXHAUSTED", surfaced as a
-    // thrown Error whose message contains that text (not an HTTP status we can read directly).
-    const isRateLimit = /quota|rate.?limit|429|RESOURCE_EXHAUSTED/i.test(message);
-    const isModelUnavailable = /no longer available|404 Not Found/i.test(message);
+    const isRateLimit = RATE_LIMIT_ERROR_PATTERN.test(message);
+    const isModelUnavailable = MODEL_UNAVAILABLE_ERROR_PATTERN.test(message);
 
     if (isRateLimit) {
       const retrySeconds = extractRetrySeconds(message);
@@ -145,7 +128,7 @@ app.post('/api/chat', async (req, res) => {
 
 app.get('/api/health', (_req, res) => res.json({ ok: true, hasApiKey: Boolean(apiKey) }));
 
-const PORT = process.env.PORT || 8787;
+const PORT = process.env.PORT || DEFAULT_PORT;
 app.listen(PORT, () => {
   console.log(`Chat backend listening on http://localhost:${PORT}`);
 });
