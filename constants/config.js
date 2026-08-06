@@ -37,6 +37,16 @@ export const THINKING_LEVEL = 'low';
 /** Caps voice replies to a short, spoken-friendly length (text replies are left unbounded). */
 export const VOICE_MAX_OUTPUT_TOKENS = 400;
 
+// ElevenLabs' Voice Library isn't usable via the API on the free plan — only voices
+// actually saved to the account's "My Voices" work. There's no ID that's guaranteed
+// to work for every account, so there's deliberately no default here: ELEVENLABS_VOICE_ID
+// must be set in .env to the id of a voice already in *your* My Voices (see .env.example
+// for how to get one).
+
+// eleven_turbo_v2_5 is ElevenLabs' low-latency model — the right tradeoff for a live call,
+// where every extra second before the assistant starts speaking is felt directly.
+export const DEFAULT_ELEVENLABS_MODEL_ID = 'eleven_turbo_v2_5';
+
 /** Matches a "Please retry in Xs" hint inside Gemini's error message, if present. */
 export const RETRY_SECONDS_PATTERN = /retry in\s+([\d.]+)s/i;
 
