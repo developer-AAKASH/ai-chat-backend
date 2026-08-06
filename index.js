@@ -3,6 +3,7 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
 import {
+  DEFAULT_ELEVENLABS_MODEL_ID,
   DEFAULT_MODEL_NAME,
   DEFAULT_PORT,
   JSON_BODY_LIMIT,
@@ -30,6 +31,23 @@ if (!apiKey) {
 const genAI = apiKey ? new GoogleGenAI({ apiKey }) : null;
 
 const MODEL_NAME = process.env.GEMINI_MODEL || DEFAULT_MODEL_NAME;
+
+const elevenLabsApiKey = process.env.ELEVENLABS_API_KEY;
+if (!elevenLabsApiKey) {
+  console.warn(
+      '\n⚠️  ELEVENLABS_API_KEY is not set. /api/tts will return an error until you add it to backend/.env\n',
+  );
+}
+// ElevenLabs' free tier can only use voices from the account's own "My Voices", not
+// voices called directly from the shared Voice Library — so there's no safe universal
+// default here. See .env.example for how to get a voice id that will actually work.
+const ELEVENLABS_VOICE_ID = process.env.ELEVENLABS_VOICE_ID;
+if (elevenLabsApiKey && !ELEVENLABS_VOICE_ID) {
+  console.warn(
+      '\n⚠️  ELEVENLABS_VOICE_ID is not set. /api/tts will return an error until you add it to backend/.env\n',
+  );
+}
+const ELEVENLABS_MODEL_ID = process.env.ELEVENLABS_MODEL_ID || DEFAULT_ELEVENLABS_MODEL_ID;
 
 let lastRequestAt = 0;
 
@@ -127,6 +145,84 @@ app.post('/api/chat', async (req, res) => {
 });
 
 app.get('/api/health', (_req, res) => res.json({ ok: true, hasApiKey: Boolean(apiKey) }));
+
+/**
+ * POST /api/tts
+ * Body: { text: string }
+ * Returns: raw audio/mpeg bytes — `text` spoken aloud by ElevenLabs.
+ *
+ * Same proxy pattern as /api/chat: the ElevenLabs API key lives only on the server,
+ * never in the browser. Used by the voice call's "assistant speaking" turns —
+ * text chat doesn't touch this route.
+ */
+app.post('/api/tts', async (req, res) => {
+  if (!elevenLabsApiKey) {
+    return res.status(500).json({
+      error: 'Server is missing ELEVENLABS_API_KEY. Add it to backend/.env and restart the server.',
+    });
+  }
+  if (!ELEVENLABS_VOICE_ID) {
+    return res.status(500).json({
+      error:
+          'Server is missing ELEVENLABS_VOICE_ID. Add a voice to "My Voices" in the ElevenLabs ' +
+          'dashboard (Voice Library → the + button on any voice — free, no subscription needed), ' +
+          'copy its voice id, set ELEVENLABS_VOICE_ID to it in backend/.env, and restart the server.',
+    });
+  }
+
+  const { text } = req.body;
+  if (typeof text !== 'string' || !text.trim()) {
+    return res.status(400).json({ error: 'Request body must include non-empty "text".' });
+  }
+
+  try {
+    const elevenRes = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${ELEVENLABS_VOICE_ID}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'audio/mpeg',
+        'xi-api-key': elevenLabsApiKey,
+      },
+      body: JSON.stringify({
+        text,
+        model_id: ELEVENLABS_MODEL_ID,
+        voice_settings: { stability: 0.5, similarity_boost: 0.75 },
+      }),
+    });
+
+    if (!elevenRes.ok) {
+      const body = await elevenRes.json().catch(() => null);
+      const detail = body?.detail;
+      console.error('ElevenLabs request failed:', elevenRes.status, detail ?? body);
+
+      let error = 'Failed to generate speech audio. Please try again.';
+      if (elevenRes.status === 401) {
+        error = 'ElevenLabs rejected the API key. Check ELEVENLABS_API_KEY in backend/.env.';
+      } else if (detail?.code === 'paid_plan_required') {
+        // Free tier can only use voices saved to the account's "My Voices", not ones
+        // called directly from the shared Voice Library — ELEVENLABS_VOICE_ID is
+        // pointing at a library voice that was never added to the account.
+        error =
+            'This voice isn\'t usable on the free plan via the API. In the ElevenLabs dashboard, ' +
+            'open the Voice Library, click the + on a voice to add it to "My Voices", then set ' +
+            'ELEVENLABS_VOICE_ID to that voice\'s id (found on its My Voices page) and restart the server.';
+      } else if (elevenRes.status === 429) {
+        error = 'ElevenLabs rate limit reached. Please wait a moment and try again.';
+      } else if (typeof detail?.message === 'string') {
+        error = detail.message;
+      }
+
+      return res.status(elevenRes.status === 401 ? 500 : 502).json({ error });
+    }
+
+    const audioBuffer = Buffer.from(await elevenRes.arrayBuffer());
+    res.set('Content-Type', 'audio/mpeg');
+    res.send(audioBuffer);
+  } catch (err) {
+    console.error('ElevenLabs request failed:', err);
+    res.status(500).json({ error: 'Failed to generate speech audio.' });
+  }
+});
 
 const PORT = process.env.PORT || DEFAULT_PORT;
 app.listen(PORT, () => {
